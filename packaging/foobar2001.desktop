@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=foobar 2001
+GenericName=Music Player
+Comment=a Music Odyssey - an advanced audio player
+Exec=foobar2001 %F
+Icon=foobar2001
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;playlist;flac;
+MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/mp3;audio/mp4;audio/x-m4a;audio/aac;audio/ogg;audio/x-vorbis+ogg;audio/vorbis;audio/wav;audio/x-wav;audio/aiff;audio/x-aiff;audio/x-matroska;audio/webm;audio/x-mpegurl;
+StartupWMClass=foobar2001
+StartupNotify=true
