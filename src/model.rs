@@ -8,8 +8,11 @@ use lofty::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub const AUDIO_EXTS: &[&str] = &[
+    "mid", "midi", "spc", "rsn",
     "flac", "mp3", "mp2", "mp1", "m4a", "m4b", "mp4", "aac", "alac", "ogg", "oga", "wav", "wave",
     "aif", "aiff", "aifc", "caf", "mka", "webm",
+    "mod", "xm", "s3m", "it", "mptm", "mtm", "669", "amf", "ams", "dbm", "dmf", "dsm",
+    "far", "gdm", "med", "okt", "ptm", "stm", "ult", "umx",
 ];
 
 pub fn is_audio(p: &Path) -> bool {
@@ -22,6 +25,7 @@ pub fn is_audio(p: &Path) -> bool {
 #[serde(default)]
 pub struct Track {
     pub path: PathBuf,
+    pub member: Option<String>,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -192,13 +196,21 @@ pub fn read_tracks(files: Vec<PathBuf>, progress: impl Fn(usize, usize) + Sync) 
                 let progress = &progress;
                 s.spawn(move || {
                     c.iter()
-                        .map(|p| {
+                        .flat_map(|p| {
                             let t = read_track(p);
                             let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                             if d % 50 == 0 {
                                 progress(d, total);
                             }
-                            t
+                            if t.codec == "RSN" {
+                                if let Ok(entries) = crate::rsn::members(p) {
+                                    return entries.into_iter().map(|name| Track {
+                                        title: Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().into(),
+                                        member: Some(name), ..t.clone()
+                                    }).collect();
+                                }
+                            }
+                            vec![t]
                         })
                         .collect::<Vec<_>>()
                 })

@@ -1,6 +1,11 @@
 //! foobar 2001 - a Music Odyssey
 
 mod app;
+mod radio;
+mod fingerprinting;
+mod identify;
+mod retro;
+mod rsn;
 mod art;
 mod audio;
 mod desktop;

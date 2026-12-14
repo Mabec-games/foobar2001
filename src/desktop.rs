@@ -17,7 +17,14 @@ fn exec_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(APP_ID))
 }
 
+fn icon_path(size: u32) -> PathBuf {
+    data_home().join(format!("icons/hicolor/{size}x{size}/apps/{APP_ID}.png"))
+}
+
 fn desktop_entry() -> String {
+    // Let launchers and Wayland taskbars bypass stale icon theme lookups.
+    let icon = icon_path(512);
+    let icon = icon.to_string_lossy().replace('\\', "\\\\");
     let exec = exec_path();
     let exec = exec.to_string_lossy();
     let quoted = if exec.contains(' ') { format!("\"{exec}\"") } else { exec.into_owned() };
@@ -29,7 +36,7 @@ GenericName=Music Player\n\
 Comment=a Music Odyssey - an advanced audio player\n\
 Exec={quoted} %F\n\
 TryExec={quoted}\n\
-Icon={APP_ID}\n\
+Icon={icon}\n\
 Terminal=false\n\
 Categories=AudioVideo;Audio;Player;\n\
 Keywords=music;audio;player;playlist;flac;\n\
@@ -45,7 +52,7 @@ fn data_home() -> PathBuf {
 
 fn icon_sizes() -> Vec<(u32, Vec<u8>)> {
     let Ok(img) = image::load_from_memory(ICON_PNG) else { return vec![] };
-    [16u32, 32, 48, 64, 128, 256, 512]
+    [16u32, 32, 48, 64, 128, 256]
         .into_iter()
         .filter_map(|s| {
             let r = img.resize_exact(s, s, image::imageops::FilterType::Lanczos3);
@@ -59,10 +66,13 @@ fn icon_sizes() -> Vec<(u32, Vec<u8>)> {
 /// Install the menu entry + icons, and optionally a shortcut on the desktop.
 pub fn install(on_desktop: bool) -> Result<String, String> {
     let data = data_home();
+    let original = icon_path(512);
+    std::fs::create_dir_all(original.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(original, ICON_PNG).map_err(|e| e.to_string())?;
     for (size, png) in icon_sizes() {
-        let dir = data.join(format!("icons/hicolor/{size}x{size}/apps"));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(format!("{APP_ID}.png")), png).map_err(|e| e.to_string())?;
+        let path = icon_path(size);
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(path, png).map_err(|e| e.to_string())?;
     }
     let apps = data.join("applications");
     std::fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
@@ -99,7 +109,7 @@ pub fn uninstall() -> String {
         let _ = std::fs::remove_file(d.join(format!("{APP_ID}.desktop")));
     }
     for s in [16, 32, 48, 64, 128, 256, 512] {
-        let _ = std::fs::remove_file(data.join(format!("icons/hicolor/{s}x{s}/apps/{APP_ID}.png")));
+        let _ = std::fs::remove_file(icon_path(s));
     }
     "Removed menu entry, desktop shortcut and icons".into()
 }
@@ -112,7 +122,7 @@ pub fn is_installed() -> bool {
 pub fn refresh_if_moved() {
     let f = data_home().join(format!("applications/{APP_ID}.desktop"));
     if let Ok(cur) = std::fs::read_to_string(&f) {
-        if cur != desktop_entry() {
+        if cur != desktop_entry() || std::fs::read(icon_path(512)).as_deref().ok() != Some(ICON_PNG) {
             let desk = desktop_folder()
                 .map(|d| d.join(format!("{APP_ID}.desktop")))
                 .is_some_and(|p| p.exists());

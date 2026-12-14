@@ -36,6 +36,8 @@ fn t0() -> Instant {
 
 #[derive(Clone, Debug)]
 pub struct PlayItem {
+    pub radio: Option<Arc<crate::radio::Connection>>,
+    pub member: Option<String>,
     pub id: u64,
     pub path: PathBuf,
     /// Linear gain (ReplayGain etc.) applied while decoding.
@@ -66,7 +68,8 @@ struct Shared {
     stopped: AtomicBool,
     segments: Mutex<VecDeque<Segment>>,
     vis: Mutex<VisBuf>,
-    error: Mutex<Option<String>>,
+    capture: Mutex<Option<Vec<f32>>>,
+    error: Mutex<Option<(u64, String)>>,
 }
 
 struct VisBuf {
@@ -91,6 +94,7 @@ impl Player {
             out_rate: AtomicU32::new(44100),
             stopped: AtomicBool::new(true),
             segments: Mutex::new(VecDeque::new()),
+            capture: Mutex::new(None),
             vis: Mutex::new(VisBuf { l: vec![0.0; VIS_LEN], r: vec![0.0; VIS_LEN], pos: 0 }),
             error: Mutex::new(None),
         });
@@ -126,7 +130,7 @@ impl Player {
     pub fn set_volume(&self, gain: f32) {
         self.sh.volume.store(gain.to_bits(), Ordering::Relaxed);
     }
-    pub fn take_error(&self) -> Option<String> {
+    pub fn take_error(&self) -> Option<(u64, String)> {
         self.sh.error.lock().unwrap().take()
     }
 
@@ -146,6 +150,18 @@ impl Player {
         Some((s.id, pos))
     }
 
+    pub fn start_capture(&self) {
+        let capacity = self.sh.out_rate.load(Ordering::Relaxed) as usize * 12;
+        *self.sh.capture.lock().unwrap() = Some(Vec::with_capacity(capacity));
+    }
+    pub fn take_capture(&self) -> Option<(Vec<f32>, u32)> {
+        let rate = self.sh.out_rate.load(Ordering::Relaxed);
+        let mut capture = self.sh.capture.lock().unwrap();
+        if capture.as_ref().is_some_and(|samples| samples.len() >= rate as usize * 12) {
+            capture.take().map(|samples| (samples, rate))
+        } else { None }
+    }
+    pub fn cancel_capture(&self) { *self.sh.capture.lock().unwrap() = None; }
     /// Copy of the most recent mono samples (oldest first) and the output rate.
     pub fn vis_samples(&self, out: &mut Vec<f32>) -> u32 {
         out.clear();
@@ -171,9 +187,7 @@ impl Player {
 // ---------------------------------------------------------------------------------------------
 
 struct Source {
-    format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
-    track_id: u32,
+    decoder: SourceDecoder,
     time_base: Option<TimeBase>,
     rate: u32,
     gain: f32,
@@ -181,16 +195,33 @@ struct Source {
     skip_frames: u64,
 }
 
+enum SourceDecoder {
+    Symphonia { format: Box<dyn FormatReader>, decoder: Box<dyn AudioDecoder>, track_id: u32 },
+    OpenMpt(openmpt::module::Module),
+    Retro(crate::retro::Retro),
+}
+
 fn open_source(item: &PlayItem) -> Result<Source, String> {
-    let file = File::open(&item.path).map_err(|e| format!("{}: {e}", item.path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    if item.path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mid", "midi", "spc", "rsn"].contains(&e.to_ascii_lowercase().as_str())) {
+        let decoder = crate::retro::Retro::open(&item.path, item.member.as_deref())?;
+        return Ok(Source { rate: decoder.rate(), decoder: SourceDecoder::Retro(decoder), time_base: None, gain: item.gain, id: item.id, skip_frames: 0 });
+    }
+    if is_module_file(&item.path) {
+        return open_module_source(item);
+    }
+    let input: Box<dyn symphonia::core::io::MediaSource> = if let Some(connection) = &item.radio {
+        Box::new(symphonia::core::io::ReadOnlySource::new(connection.reader()?))
+    } else {
+        Box::new(File::open(&item.path).map_err(|e| format!("{}: {e}", item.path.display()))?)
+    };
+    let mss = MediaSourceStream::new(input, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = item.path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
     let format = symphonia::default::get_probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|e| format!("{}: unsupported format ({e})", file_name(&item.path)))?;
+        .map_err(|e| item.radio.as_ref().and_then(|c| c.failure()).unwrap_or_else(|| if item.radio.is_some() { format!("Station stream could not be decoded ({e})") } else { format!("{}: unsupported format ({e})", file_name(&item.path)) }))?;
     let track = format
         .default_track(TrackType::Audio)
         .ok_or_else(|| format!("{}: no audio track", file_name(&item.path)))?;
@@ -205,7 +236,32 @@ fn open_source(item: &PlayItem) -> Result<Source, String> {
         .map_err(|e| format!("{}: unsupported codec ({e})", file_name(&item.path)))?;
     let track_id = track.id;
     let time_base = track.time_base;
-    Ok(Source { format, decoder, track_id, time_base, rate, gain: item.gain, id: item.id, skip_frames: 0 })
+    Ok(Source { decoder: SourceDecoder::Symphonia { format, decoder, track_id }, time_base, rate, gain: item.gain, id: item.id, skip_frames: 0 })
+}
+
+fn is_module_file(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("mod" | "xm" | "s3m" | "it" | "mptm" | "mtm" | "669" | "amf" | "ams" | "dbm" | "dmf" | "dsm" | "far" | "gdm" | "med" | "okt" | "ptm" | "stm" | "ult" | "umx"))
+}
+
+fn open_module_source(item: &PlayItem) -> Result<Source, String> {
+    let mut bytes = std::fs::read(&item.path).map_err(|e| format!("{}: {e}", item.path.display()))?;
+    let mut module = openmpt::module::Module::create_from_memory(&mut bytes, openmpt::module::Logger::None, &[])
+        .map_err(|_| format!("{}: unsupported tracker module", file_name(&item.path)))?;
+    module.set_repeat_count(0);
+    Ok(Source {
+        decoder: SourceDecoder::OpenMpt(module), time_base: None, rate: 48000,
+        gain: item.gain, id: item.id, skip_frames: 0,
+    })
+}
+
+pub(crate) fn probe_radio(item: &PlayItem) -> Result<(), String> {
+    let mut source = open_source(item)?;
+    let mut scratch = Vec::new();
+    let mut samples = Vec::new();
+    match source.decode_into(&mut scratch, &mut samples)? {
+        Decoded::Frames if !samples.is_empty() => Ok(()),
+        _ => Err("Station sent no audio".into()),
+    }
 }
 
 fn file_name(p: &Path) -> String {
@@ -221,22 +277,41 @@ impl Source {
     /// Decode one packet into interleaved stereo f32 appended to `out`.
     fn decode_into(&mut self, scratch: &mut Vec<f32>, out: &mut Vec<f32>) -> Result<Decoded, String> {
         loop {
-            let packet = match self.format.next_packet() {
+            let (format, decoder, track_id) = match &mut self.decoder {
+                SourceDecoder::Retro(retro) => {
+                    let start = out.len();
+                    if !retro.render(out)? { return Ok(Decoded::Eof); }
+                    for sample in &mut out[start..] { *sample *= self.gain; }
+                    return Ok(Decoded::Frames);
+                }
+                SourceDecoder::OpenMpt(module) => {
+                    let mut samples = Vec::with_capacity(4096);
+                    let frames = module.read_interleaved_float_stereo(48000, &mut samples);
+                    if frames == 0 { return Ok(Decoded::Eof); }
+                    // Vec length is zero after capacity allocation, the C API writes into
+                    // its allocation. Set the initialized length before reading samples.
+                    unsafe { samples.set_len(frames * 2); }
+                    out.extend(samples.into_iter().map(|s| s * self.gain));
+                    return Ok(Decoded::Frames);
+                }
+                SourceDecoder::Symphonia { format, decoder, track_id } => (format, decoder, *track_id),
+            };
+            let packet = match format.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) => return Ok(Decoded::Eof),
                 Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     return Ok(Decoded::Eof);
                 }
                 Err(SymError::ResetRequired) => {
-                    self.decoder.reset();
+                    decoder.reset();
                     continue;
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            if packet.track_id != self.track_id {
+            if packet.track_id != track_id {
                 continue;
             }
-            let buf = match self.decoder.decode(&packet) {
+            let buf = match decoder.decode(&packet) {
                 Ok(b) => b,
                 Err(SymError::DecodeError(_)) => continue,
                 Err(e) => return Err(e.to_string()),
@@ -274,12 +349,16 @@ impl Source {
     }
 
     fn seek(&mut self, secs: f64) -> Result<f64, String> {
+        if let SourceDecoder::Retro(retro) = &mut self.decoder { return retro.seek(secs); }
+        if let SourceDecoder::OpenMpt(module) = &mut self.decoder {
+            return Ok(module.set_position_seconds(secs));
+        }
+        let SourceDecoder::Symphonia { format, decoder, track_id } = &mut self.decoder else { unreachable!() };
         let time = Time::try_from_secs_f64(secs).unwrap_or(Time::ZERO);
-        let seeked = self
-            .format
-            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
+        let seeked = format
+            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(*track_id) })
             .map_err(|e| e.to_string())?;
-        self.decoder.reset();
+        decoder.reset();
         self.skip_frames = 0;
         if let Some(tb) = self.time_base {
             let req = tb.calc_time(seeked.required_ts).map(|t| t.as_secs_f64());
@@ -377,9 +456,9 @@ impl Engine {
         }
     }
 
-    fn report(&self, msg: String) {
+    fn report(&self, id: u64, msg: String) {
         eprintln!("audio: {msg}");
-        *self.sh.error.lock().unwrap() = Some(msg);
+        *self.sh.error.lock().unwrap() = Some((id, msg));
     }
 
     fn run(mut self) {
@@ -412,13 +491,14 @@ impl Engine {
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Play(item) => {
+                self.next = None;
                 self.flush();
                 self.switch_to = None;
                 self.draining = false;
                 match open_source(&item) {
                     Ok(src) => self.start(src, 0.0),
                     Err(e) => {
-                        self.report(e);
+                        self.report(item.id, e);
                         self.stop_all();
                     }
                 }
@@ -436,7 +516,7 @@ impl Engine {
                             self.flush();
                             self.push_segment(id, at);
                         }
-                        Err(e) => self.report(format!("seek failed: {e}")),
+                        Err(e) => self.report(id, format!("seek failed: {e}")),
                     }
                 }
             }
@@ -493,7 +573,7 @@ impl Engine {
 
     fn start(&mut self, src: Source, offset: f64) {
         if let Err(e) = self.ensure_output(src.rate) {
-            self.report(e);
+            self.report(src.id, e);
             self.stop_all();
             return;
         }
@@ -531,6 +611,7 @@ impl Engine {
         self.pending_pos = 0;
         let Some(src) = self.src.as_mut() else { return };
         self.decoded.clear();
+        let source_id = src.id;
         match src.decode_into(&mut self.scratch, &mut self.decoded) {
             Ok(Decoded::Frames) => {
                 if let Some(rs) = self.resampler.as_mut() {
@@ -541,7 +622,7 @@ impl Engine {
             }
             Ok(Decoded::Eof) => self.on_eof(),
             Err(e) => {
-                self.report(format!("decode error: {e}"));
+                self.report(source_id, format!("decode error: {e}"));
                 self.on_eof();
             }
         }
@@ -570,7 +651,7 @@ impl Engine {
                 }
             }
             Err(e) => {
-                self.report(e);
+                self.report(next.id, e);
                 self.draining = true;
             }
         }
@@ -722,6 +803,12 @@ where
                     }
                 }
                 if frames > 0 {
+                    if let Ok(mut capture) = sh.capture.try_lock() {
+                        if let Some(samples) = capture.as_mut() {
+                            let remaining = samples.capacity().saturating_sub(samples.len());
+                            samples.extend(vis_tmp.chunks_exact(2).take(remaining).map(|p| (p[0] + p[1]) * 0.5));
+                        }
+                    }
                     sh.played.fetch_add(frames, Ordering::AcqRel);
                     if let Ok(mut v) = sh.vis.try_lock() {
                         let n = vis_tmp.len() / 2;
@@ -739,4 +826,51 @@ where
             None,
         )
         .map_err(|e| format!("could not open audio device: {e}"))
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires HTTP audio fixture at FOOBAR_RADIO_TEST_URL"]
+    fn decode_http_audio() {
+        let url=std::env::var("FOOBAR_RADIO_TEST_URL").unwrap();
+        let connection=crate::radio::Connection::start(&url).unwrap();
+        let item=PlayItem { radio:Some(connection.clone()),member:None,id:1,path:PathBuf::from(if url.ends_with(".aac"){"radio.aac"}else{"radio.mp3"}),gain:1.0 };
+        let mut source=open_source(&item).unwrap();
+        let(mut scratch,mut pcm)=(vec![],vec![]);
+        for _ in 0..50 { if matches!(source.decode_into(&mut scratch,&mut pcm).unwrap(),Decoded::Eof){break;} }
+        connection.cancel();
+        assert!(pcm.iter().any(|v|v.abs()>0.001));
+    }
+}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    #[test]
+    fn render_module_fixture() {
+        let Some(path) = std::env::var_os("FOOBAR2001_TEST_MODULE") else {
+            return;
+        };
+        let item = PlayItem {
+            id: 1,
+            path: PathBuf::from(path),
+            radio: None,
+            member: None,
+            gain: 1.0,
+        };
+        let mut source = open_module_source(&item).unwrap();
+        let (mut scratch, mut pcm) = (Vec::new(), Vec::new());
+        for _ in 0..20 {
+            if matches!(source.decode_into(&mut scratch, &mut pcm).unwrap(), Decoded::Eof) {
+                break;
+            }
+        }
+        assert!(pcm.len() >= 2048);
+        assert!(pcm.iter().all(|sample| sample.is_finite()));
+        assert!(pcm.iter().any(|sample| sample.abs() > 0.001));
+        assert!(source.seek(0.1).unwrap() >= 0.0);
+    }
 }

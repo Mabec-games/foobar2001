@@ -10,6 +10,7 @@ use egui::{
     Sense, Stroke, TextureHandle, Vec2, pos2, vec2,
 };
 use egui_extras::{Column, TableBuilder};
+use image::AnimationDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::art;
@@ -71,6 +72,7 @@ pub enum RgMode {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
+    pub radio_favorites: Vec<crate::radio::Station>,
     pub volume_db: f32,
     pub order: Order,
     pub theme: ThemeChoice,
@@ -95,6 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            radio_favorites: Vec::new(),
             volume_db: 0.0,
             order: Order::Default,
             theme: ThemeChoice::System,
@@ -313,6 +316,16 @@ struct Playing {
 }
 
 pub struct App {
+    identify_metadata: Option<Receiver<Option<String>>>,
+    identify_result: String,
+    identify_rx: Option<Receiver<Result<String, String>>>,
+    identify_recording: Option<Instant>,
+    radio_lookup: Option<Receiver<crate::radio::Station>>,
+    radio_browser: crate::radio::Browser,
+    show_radio: bool,
+    radio_connection: Option<std::sync::Arc<crate::radio::Connection>>,
+    radio_status: String,
+    radio_url: Option<String>,
     ctx: egui::Context,
     player: Player,
     s: Settings,
@@ -351,6 +364,9 @@ pub struct App {
     title: String,
     pl_filter: String,
     icon_tex: Option<TextureHandle>,
+    about_logo_clicks: u8,
+    about_dancer_frames: Vec<TextureHandle>,
+    dance_frame: Option<usize>,
     vis: Visualizer,
     vis_full: bool,
     last_pointer_move: Instant,
@@ -387,6 +403,19 @@ impl App {
                 egui::TextureOptions::LINEAR,
             )
         });
+        let about_dancer_frames = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(include_bytes!("../assets/about_dancer.webp")))
+            .ok()
+            .map(|decoder| decoder.into_frames().collect_frames().unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, frame)| {
+                let buf = frame.into_buffer();
+                let size = [buf.width() as usize, buf.height() as usize];
+                let texture = ctx.load_texture(format!("about-dancer-{i}"), egui::ColorImage::from_rgba_unmultiplied(size, buf.as_raw()), egui::TextureOptions::NEAREST);
+                texture
+            })
+            .collect();
         let mut app = App {
             ctx,
             player,
@@ -417,6 +446,8 @@ impl App {
             renaming: None,
             props: None,
             show_prefs: false,
+            identify_metadata: None, identify_result: String::new(), identify_rx: None, identify_recording: None,
+            radio_lookup: None, radio_browser: Default::default(), show_radio: false, radio_connection: None, radio_status: String::new(), radio_url: None,
             show_about: false,
             stop_after_current: false,
             spectrum: Spectrum::new(40),
@@ -426,6 +457,9 @@ impl App {
             title: String::new(),
             pl_filter: String::new(),
             icon_tex,
+            about_logo_clicks: 0,
+            about_dancer_frames,
+            dance_frame: None,
             vis: Visualizer::new(),
             vis_full: start_vis,
             last_pointer_move: Instant::now(),
@@ -535,7 +569,7 @@ impl App {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 match old.get(&f) {
-                    Some(t) if t.mtime == mtime => keep.push(t.clone()),
+                    Some(t) if t.mtime == mtime && t.codec != "RSN" => keep.push(t.clone()),
                     _ => todo.push(f),
                 }
             }
@@ -677,7 +711,7 @@ impl App {
     fn alloc_play(&mut self, pl_id: u64, index: usize, track: Track) -> PlayItem {
         let id = self.next_play_id;
         self.next_play_id += 1;
-        let item = PlayItem { id, path: track.path.clone(), gain: self.gain_for(&track) };
+        let item = PlayItem { id, radio: None, member: track.member.clone(), path: track.path.clone(), gain: self.gain_for(&track) };
         self.play_map.insert(id, (pl_id, index, track));
         if self.play_map.len() > 64 {
             self.play_map.retain(|k, _| *k + 32 > id);
@@ -690,6 +724,10 @@ impl App {
         let pl_id = self.playlists[pi].id;
         let item = self.alloc_play(pl_id, idx, t.clone());
         let play_id = item.id;
+        self.player.cancel_capture();
+        self.identify_recording = None;
+        self.identify_metadata = None;
+        self.cancel_radio();
         self.player.play(item);
         self.playing = Some(Playing { play_id, pl_id, index: idx, track: t });
         self.history.push((pl_id, idx));
@@ -747,8 +785,30 @@ impl App {
     }
 
     fn sync_player(&mut self) {
-        if let Some(err) = self.player.take_error() {
+        if let Some(s) = self.radio_lookup.as_ref().and_then(|rx| rx.try_recv().ok()) { self.tune(s); }
+        if let Some((_id, err)) = self.player.take_error().filter(|(id, _)| self.playing.as_ref().is_some_and(|p| p.play_id == *id)) {
+            if self.radio_connection.is_some() {
+                if err.contains("HTTP error") {
+                    if let Some(url) = &self.radio_url { self.radio_browser.mark_unavailable(url); }
+                }
+                self.radio_status = err.clone();
+            }
             self.notify(err);
+        }
+        if self.radio_connection.is_some() {
+            if let Some(p) = &self.playing {
+                if let Some((id,pos)) = self.player.now() {
+                    if id == p.play_id {
+                        self.pending_start = None;
+                        self.pos = pos;
+                        self.radio_status = format!("Live · {}", p.track.title);
+                    }
+                } else if self.pending_start.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+                    self.stop();
+                    self.radio_status = "Station unavailable".into();
+                }
+            }
+            return;
         }
         match self.player.now() {
             Some((id, pos)) => {
@@ -819,7 +879,33 @@ impl App {
         self.play_at(pi, idx.min(pl.tracks.len() - 1));
     }
 
+    fn cancel_radio(&mut self) {
+        self.radio_lookup = None;
+        if let Some(c) = self.radio_connection.take() { c.cancel(); }
+        self.radio_status.clear();
+        self.radio_url = None;
+    }
+    fn tune(&mut self, station: crate::radio::Station) {
+        self.stop();
+        let connection = match crate::radio::Connection::start(&station.url_resolved) {
+            Ok(c) => c, Err(e) => { self.radio_status = e; return; }
+        };
+        let id = self.next_play_id;
+        self.next_play_id += 1;
+        let path = PathBuf::from(if station.codec.eq_ignore_ascii_case("MP3") {"radio.mp3"} else {"radio.aac"});
+        self.player.play(PlayItem { id, path: path.clone(), radio: Some(connection.clone()), member: None, gain: 1.0 });
+        self.radio_connection = Some(connection);
+        self.radio_url = Some(station.url_resolved.clone());
+        self.radio_status = format!("Connecting to {}…",station.name);
+        self.playing = Some(Playing { play_id: id, pl_id: u64::MAX, index: 0, track: Track { path, title: station.name, artist: station.countrycode, ..Default::default() } });
+        self.pending_start = Some(Instant::now());
+    }
+
     fn stop(&mut self) {
+        self.player.cancel_capture();
+        self.identify_recording = None;
+        self.identify_metadata = None;
+        self.cancel_radio();
         self.player.stop();
         self.playing = None;
         self.pending_start = None;
@@ -1213,6 +1299,36 @@ pub fn db_to_gain(db: f32) -> f32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(result) = self.identify_metadata.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.identify_metadata = None;
+            if let Some(title) = result {
+                if self.identify_recording.take().is_some() {
+                    self.player.cancel_capture();
+                    self.identify_result = format!("Radio: {title}");
+                    self.notify(self.identify_result.clone());
+                }
+            }
+        }
+        if self.identify_recording.is_some() {
+            if self.playing.is_none() || self.player.paused() || self.identify_recording.is_some_and(|t| t.elapsed() > Duration::from_secs(30)) {
+                self.player.cancel_capture();
+                self.identify_recording = None;
+                self.identify_result = "Identification stopped".into();
+            } else if let Some((samples, rate)) = self.player.take_capture() {
+                self.identify_recording = None;
+                self.identify_result = "Identifying…".into();
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                self.identify_rx = Some(rx);
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || { let _ = tx.send(crate::identify::identify(samples, rate)); ctx.request_repaint(); });
+            }
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(result) = self.identify_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.identify_rx = None;
+            self.identify_result = result.unwrap_or_else(|e| e);
+            self.notify(self.identify_result.clone());
+        }
         self.poll_jobs();
         self.sync_player();
         self.handle_mpris();
@@ -1224,8 +1340,15 @@ impl eframe::App for App {
             self.tree_dirty = false;
         }
         let playing_now = self.playing.is_some() && !self.player.paused();
-        if self.s.show_spectrum && !self.vis_full {
+        if (self.s.show_spectrum || self.dance_frame.is_some()) && !self.vis_full {
             self.spectrum.update(&self.player, playing_now);
+            if playing_now && self.spectrum.beat && !self.about_dancer_frames.is_empty() {
+                if let Some(frame) = &mut self.dance_frame {
+                    // Advance a quarter of the choreography on each musical attack.
+                    let count = self.about_dancer_frames.len();
+                    *frame = (*frame + count.div_ceil(4)) % count;
+                }
+            }
         }
         if self.s.show_vis || self.vis_full {
             self.vis.update(&self.player, playing_now, self.s.vis_mode);
@@ -1270,7 +1393,19 @@ impl eframe::App for App {
                 .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(6)))
                 .show(ui, |ui| self.vis_panel(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| self.playlist_view(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| { ui.selectable_value(&mut self.show_radio,false,"Playlists"); ui.selectable_value(&mut self.show_radio,true,"Radio"); });
+            if self.show_radio {
+                let previous = self.s.radio_favorites.len();
+                let selected = self.radio_browser.ui(ui, &mut self.s.radio_favorites);
+                if previous != self.s.radio_favorites.len() { self.dirty = true; }
+                if let Some(station) = selected {
+                    self.stop();
+                    self.radio_status = format!("Connecting to {}…",station.name);
+                    self.radio_lookup = Some(crate::radio::resolve(station,self.ctx.clone()));
+                }
+            } else { self.playlist_view(ui); }
+        });
 
         self.windows(ui.ctx());
 
@@ -1296,6 +1431,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.cancel_radio();
         self.save();
     }
 }
@@ -1495,7 +1631,7 @@ impl App {
                 if ui.button("Remove duplicates").clicked() {
                     let pi = self.active;
                     let mut seen = HashSet::new();
-                    self.playlists[pi].tracks.retain(|t| seen.insert(t.path.clone()));
+                    self.playlists[pi].tracks.retain(|t| seen.insert((t.path.clone(), t.member.clone())));
                     self.playlists[pi].sel.clear();
                     self.relocate_playing(pi);
                 }
@@ -1658,6 +1794,19 @@ impl App {
                 });
             ui.add_space(8.0);
 
+            if ui.add_enabled(self.playing.is_some() && self.identify_recording.is_none() && self.identify_rx.is_none(), egui::Button::new("Identify")).on_hover_text("Send an audio fingerprint to Shazam").clicked() {
+                self.player.start_capture();
+                if let Some(url) = self.radio_url.clone() {
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.identify_metadata = Some(rx);
+                    let ctx = self.ctx.clone();
+                    std::thread::spawn(move || { let _ = tx.send(crate::radio::song_metadata(&url)); ctx.request_repaint(); });
+                }
+                self.identify_recording = Some(Instant::now());
+                self.identify_result = "Listening for 12 seconds…".into();
+            }
+            if !self.identify_result.is_empty() { ui.label("♪").on_hover_text(&self.identify_result); }
+
             // Right side: volume + spectrum, then seekbar fills the middle.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -1672,7 +1821,13 @@ impl App {
                     resp.on_hover_text("Double-click for the full-screen visualizer");
                 }
                 self.volume_slider(ui);
-                self.seekbar(ui);
+                if self.radio_status.is_empty() {
+                    self.seekbar(ui);
+                } else {
+                    let width = ui.available_width().max(0.0);
+                    ui.add_sized([width, 28.0], egui::Label::new(&self.radio_status).truncate())
+                        .on_hover_text(&self.radio_status);
+                }
             });
         });
     }
@@ -2477,8 +2632,21 @@ impl App {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
-                        if let Some(icon) = &self.icon_tex {
-                            ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(96.0)));
+                        if let Some(frame) = self.dance_frame.and_then(|i| self.about_dancer_frames.get(i)) {
+                            let (slot, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+                            let resolution = frame.resolution_vec2();
+                            let size = resolution * (slot.height() / resolution.y);
+                            let center = slot.center();
+                            egui::Image::new(frame).paint_at(ui, Rect::from_center_size(center, size));
+                        } else if let Some(icon) = &self.icon_tex {
+                            let response = ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::splat(96.0)).sense(egui::Sense::click()));
+                            if response.clicked() {
+                                self.about_logo_clicks = self.about_logo_clicks.saturating_add(1);
+                                if self.about_logo_clicks >= 5 {
+                                    self.dance_frame = Some(0);
+                                    self.about_logo_clicks = 0;
+                                }
+                            }
                         }
                         ui.label(RichText::new(APP_TITLE).size(22.0).strong());
                         ui.label(RichText::new(APP_SUBTITLE).italics());
@@ -2493,6 +2661,8 @@ impl App {
                 });
             if !open {
                 self.show_about = false;
+                self.dance_frame = None;
+                self.about_logo_clicks = 0;
             }
         }
     }

@@ -47,12 +47,41 @@ fn hgrad_rect(mesh: &mut Mesh, r: Rect, left: Color32, right: Color32) {
 
 // ---------------------------------------------------------------------------------------------
 
+// Detect attacks before the display bars apply their slow decay.
+#[derive(Default)]
+struct OnsetDetector {
+    previous: Vec<f32>,
+    average: f32,
+    cooldown: f32,
+}
+
+impl OnsetDetector {
+    fn update(&mut self, bands: &[f32], dt: f32) -> bool {
+        self.previous.resize(bands.len(), 0.0);
+        let mut flux = 0.0;
+        for (i, (&level, previous)) in bands.iter().zip(&mut self.previous).enumerate() {
+            let rise = (level - *previous).max(0.0);
+            let weight = if i < bands.len() / 3 { 1.0 } else { 0.6 };
+            flux += weight * rise * rise;
+            *previous = level;
+        }
+        let flux = (flux / bands.len().max(1) as f32).sqrt();
+        self.cooldown = (self.cooldown - dt).max(0.0);
+        let hit = self.cooldown == 0.0 && flux > (self.average * 2.0).max(0.022);
+        self.average += (flux - self.average) * (1.0 - (-dt / 0.30).exp());
+        if hit { self.cooldown = 0.12; }
+        hit
+    }
+}
+
 pub struct Spectrum {
     fft: Arc<dyn rustfft::Fft<f32>>,
     window: Vec<f32>,
     buf: Vec<rustfft::num_complex::Complex<f32>>,
     samples: Vec<f32>,
     pub bars: Vec<f32>,
+    pub beat: bool,
+    onset: OnsetDetector,
     pub peaks: Vec<f32>,
     last: Instant,
 }
@@ -70,6 +99,8 @@ impl Spectrum {
             buf: vec![Default::default(); VIS_LEN],
             samples: Vec::with_capacity(VIS_LEN),
             bars: vec![0.0; bands],
+            beat: false,
+            onset: OnsetDetector::default(),
             peaks: vec![0.0; bands],
             last: Instant::now(),
         }
@@ -113,6 +144,7 @@ impl Spectrum {
                 }
             }
         }
+        self.beat = self.onset.update(&target, dt);
         for b in 0..bands {
             self.bars[b] = if target[b] > self.bars[b] {
                 self.bars[b] + (target[b] - self.bars[b]) * 0.65
@@ -353,6 +385,21 @@ impl Visualizer {
                     p.text(pos2(x, y + 4.0), egui::Align2::CENTER_TOP, db.to_string(), font.clone(), text);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+    #[test]
+    fn responds_to_attacks_and_holds_during_sustained_audio() {
+        let mut d = OnsetDetector::default();
+        for level in [0.0; 20] { assert!(!d.update(&[level; 40], 0.016)); }
+        for _ in 0..3 {
+            assert!(d.update(&[0.6; 40], 0.016));
+            for _ in 0..20 { assert!(!d.update(&[0.6; 40], 0.016)); }
+            assert!(!d.update(&[0.0; 40], 0.016));
         }
     }
 }
